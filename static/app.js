@@ -255,6 +255,7 @@ function toast(msg) {
 
 function show(view) {
   stopMic({ discard: true });
+  if (typeof stopConv === 'function' && CONV.mode === 'qa') stopConv(false);
   hush();
   if (view !== 'record') releaseMic(); // the phone's mic light goes off outside the record screen
   const from = S.view;
@@ -380,9 +381,10 @@ async function goHome() {
   $('#rec-main-vt').textContent = t(`vt.${myVt()}`);
   const other = Object.keys(S.schemas).find((vt) => vt !== myVt());
   $('#secondary').replaceChildren(
+    el('button', { class: 'ghost', type: 'button', onclick: () => startQaFromHome(myVt()) }, icon('i-chat'), t('qa.start')),
+    el('button', { class: 'ghost', type: 'button', onclick: () => openVoiceCall(myVt()) }, icon('i-phone'), t('vc.start')),
     el('button', { class: 'ghost', type: 'button', onclick: () => openRegister(myVt()) }, icon('i-book'), t('home.view_register')),
-    el('button', { class: 'ghost', type: 'button', onclick: () => openRecord(other) }, icon('i-mic'), t('home.record_other', { vt: t(`vt.${other}`) })),
-    ...(S.caps.call ? [el('button', { class: 'ghost', type: 'button', onclick: openCall }, icon('i-phone'), t('home.call_me'))] : []));
+    el('button', { class: 'ghost', type: 'button', onclick: () => openRecord(other) }, icon('i-mic'), t('home.record_other', { vt: t(`vt.${other}`) })));
 
   renderWaiting();
   const pending = myQueue().map((v) => ({ ...v, flags: localFlags(v), pending: true }));
@@ -598,6 +600,7 @@ function openRecord(vt) {
   M.segs = [];
   showUndo();
   $('#review').hidden = true;
+  $('#qa-panel').hidden = true;
   $('#readings').replaceChildren();
   $('#readback').hidden = true;
   S.audioId = null;
@@ -902,7 +905,7 @@ $('#undo').addEventListener('click', () => {
 let dictated;
 $('#transcript').addEventListener('input', (e) => {
   M.segs = []; showUndo();
-  // keyboard dictation (Gboard voice typing, iPhone dictation, Wispr Flow) drops a whole sentence in at once: fill the row without a tap
+  // keyboard dictation (Gboard voice typing, iPhone dictation) drops a whole sentence in at once: fill the row without a tap
   const burst = e.inputType === 'insertFromPaste' || e.inputType === 'insertReplacementText' || (e.data || '').length >= 12;
   clearTimeout(dictated);
   if (burst && !M.want) dictated = setTimeout(() => { if ($('#transcript').value.trim()) fill(); }, 700);
@@ -1330,6 +1333,488 @@ $('#csv').addEventListener('click', async () => {
     el('a', { href: url, download: `register-${S.regVt}-${S.worker.id}.csv` }).click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch { toast(t('reg.csv_need_net')); }
+});
+
+// ---------- Guided Q&A & Full-Screen Voice Call ----------
+// Asks one question at a time, speaks it aloud, listens automatically for the reply, fills the register row,
+// reads the whole row back, and saves on "yes" / "हाँ". Works with zero extra API keys (uses browser speech).
+const CONV = {
+  active: false, mode: null, seq: 0, callId: null, vt: 'anc', lang: 'en',
+  muted: false, speaker: true, rec: null, silence: null, timer: null, t0: 0,
+  lastSay: '', state: 'ended', interim: '', finalText: '', savedVisit: null,
+};
+
+const convLang = () => (S.lang === 'hi' || speechLang().startsWith('hi') ? 'hi' : 'en');
+const convVoiceLang = () => (convLang() === 'hi' ? 'hi-IN' : 'en-IN');
+
+function stopConvRec() {
+  clearTimeout(CONV.silence);
+  CONV.silence = null;
+  if (CONV.rec) {
+    const r = CONV.rec;
+    CONV.rec = null;
+    try { r.onresult = null; r.onend = null; r.onerror = null; r.abort(); } catch { /* ignore */ }
+  }
+  $('#qa-live').textContent = '';
+  $('#vc-live').textContent = '';
+}
+
+function setConvState(state) {
+  CONV.state = state;
+  const label = t(`vc.state_${state}`);
+  if (CONV.mode === 'call') {
+    const dlg = $('#voice-call-dialog');
+    dlg.classList.remove('ringing', 'speaking', 'listening', 'thinking', 'paused', 'ended');
+    dlg.classList.add(state);
+    $('#vc-status').textContent = label;
+  } else if (CONV.mode === 'qa') {
+    const badge = $('#qa-state');
+    badge.className = `qa-state ${state}`;
+    badge.textContent = label;
+    const mic = $('#qa-mic');
+    mic.classList.toggle('listening', state === 'listening');
+    $('#qa-mic-lbl').textContent = t(state === 'listening' ? 'qa.stop_listen' : 'qa.listen');
+  }
+}
+
+function addConvBubble(who, text) {
+  if (!text) return;
+  const target = CONV.mode === 'call' ? $('#vc-log') : $('#qa-log');
+  const cls = CONV.mode === 'call' ? 'vc-bubble' : 'qa-bubble';
+  target.append(el('div', { class: `${cls} ${who}` }, text));
+  target.scrollTop = target.scrollHeight;
+}
+
+function formatTimer(sec) {
+  return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+}
+
+function playRingTone() {
+  try {
+    const ctx = R.ctx || new (window.AudioContext || window.webkitAudioContext)();
+    R.ctx = ctx;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    const now = ctx.currentTime;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.exponentialRampToValueAtTime(0.05, now + 0.04);
+    g.gain.setValueAtTime(0.05, now + 0.65);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.72);
+    g.connect(ctx.destination);
+    for (const freq of [440, 480]) {
+      const o = ctx.createOscillator();
+      o.type = 'sine';
+      o.frequency.value = freq;
+      o.connect(g);
+      o.start(now);
+      o.stop(now + 0.74);
+    }
+  } catch { /* audio blocked: silent ring is fine */ }
+}
+
+async function sayAndWait(text, seq, forceSpeaker) {
+  if (!text || seq !== CONV.seq || !CONV.active) return;
+  const speakOn = CONV.mode === 'call' ? CONV.speaker : (forceSpeaker || voiceOn());
+  if (!speakOn) return;
+  const lang = convVoiceLang();
+  if (S.caps.tts && navigator.onLine) {
+    try {
+      let url = voiceCache.get(`${lang}|${text}`);
+      if (!url) {
+        const res = await api('/api/tts', { method: 'POST', body: JSON.stringify({ text, lang }) });
+        url = URL.createObjectURL(await res.blob());
+        voiceCache.set(`${lang}|${text}`, url);
+      }
+      if (seq !== CONV.seq || !CONV.active) return;
+      player.src = url;
+      await new Promise((resolve) => {
+        const done = () => { player.onended = null; player.onerror = null; clearTimeout(tm); resolve(); };
+        const tm = setTimeout(done, 18000);
+        player.onended = done;
+        player.onerror = done;
+        player.play().catch(done);
+      });
+      return;
+    } catch { /* fall back to browser voice */ }
+  }
+  if (!window.speechSynthesis || seq !== CONV.seq || !CONV.active) return;
+  const voices = speechSynthesis.getVoices() || [];
+  const prefix = lang.slice(0, 2);
+  const v = voices.find((x) => x.lang.replace('_', '-').startsWith(lang))
+    || voices.find((x) => x.lang.replace('_', '-').startsWith(prefix))
+    || voices[0];
+  await new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(tm);
+      resolve();
+    };
+    const u = new SpeechSynthesisUtterance(text);
+    if (v) u.voice = v;
+    u.lang = v ? v.lang : lang;
+    u.rate = 0.98;
+    u.onend = done;
+    u.onerror = done;
+    const tm = setTimeout(done, Math.min(18000, Math.max(3000, text.length * 110)));
+    try {
+      speechSynthesis.cancel();
+      speechSynthesis.speak(u);
+    } catch { done(); }
+  });
+}
+
+function listenForConv(seq) {
+  if (seq !== CONV.seq || !CONV.active || CONV.muted) return;
+  stopConvRec();
+  if (!SR || !navigator.onLine) {
+    setConvState('paused');
+    const inp = CONV.mode === 'call' ? $('#vc-text') : $('#qa-input');
+    inp?.focus();
+    return;
+  }
+  let rec;
+  try { rec = new SR(); } catch { setConvState('paused'); return; }
+  CONV.rec = rec;
+  CONV.interim = '';
+  CONV.finalText = '';
+  rec.lang = convVoiceLang();
+  rec.continuous = true;
+  rec.interimResults = true;
+  setConvState('listening');
+  const liveEl = CONV.mode === 'call' ? $('#vc-live') : $('#qa-live');
+
+  const submitCaptured = () => {
+    if (seq !== CONV.seq || !CONV.active) return;
+    const heard = [CONV.finalText, CONV.interim].join(' ').replace(/\s+/g, ' ').trim();
+    stopConvRec();
+    if (heard) sendConvReply(heard, false);
+    else setConvState('paused');
+  };
+
+  rec.onresult = (e) => {
+    if (seq !== CONV.seq || !CONV.active) return;
+    let fin = '';
+    let inter = '';
+    for (let i = 0; i < e.results.length; i++) {
+      const r = e.results[i];
+      if (r.isFinal) fin += `${r[0].transcript} `;
+      else inter += `${r[0].transcript} `;
+    }
+    CONV.finalText = fin.trim();
+    CONV.interim = inter.trim();
+    liveEl.textContent = [CONV.finalText, CONV.interim].filter(Boolean).join(' ');
+    clearTimeout(CONV.silence);
+    CONV.silence = setTimeout(submitCaptured, 1500);
+  };
+  rec.onerror = (e) => {
+    if (seq !== CONV.seq || !CONV.active) return;
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+      toast(t('rec.mic_denied'));
+      CONV.muted = true;
+      updateMuteUi();
+    }
+    if (e.error === 'audio-capture') toast(t('rec.mic_busy'));
+    stopConvRec();
+    setConvState('paused');
+  };
+  rec.onend = () => {
+    if (seq !== CONV.seq || !CONV.active || CONV.rec !== rec) return;
+    const heard = [CONV.finalText, CONV.interim].join(' ').replace(/\s+/g, ' ').trim();
+    CONV.rec = null;
+    clearTimeout(CONV.silence);
+    liveEl.textContent = '';
+    if (heard) sendConvReply(heard, false);
+    else setConvState('paused');
+  };
+  try { rec.start(); } catch { CONV.rec = null; setConvState('paused'); }
+}
+
+function updateMuteUi() {
+  const b = $('#vc-mute');
+  b.classList.toggle('muted', CONV.muted);
+  b.setAttribute('aria-pressed', String(CONV.muted));
+  b.querySelector('use').setAttribute('href', CONV.muted ? '#i-mute' : '#i-mic');
+  $('#vc-mute-lbl').textContent = t(CONV.muted ? 'vc.unmute' : 'vc.mute');
+}
+
+function updateSpeakerUi() {
+  const b = $('#vc-speaker');
+  b.classList.toggle('off', !CONV.speaker);
+  b.setAttribute('aria-pressed', String(CONV.speaker));
+  b.querySelector('use').setAttribute('href', CONV.speaker ? '#i-speaker' : '#i-speaker-off');
+  $('#vc-speaker-lbl').textContent = t(CONV.speaker ? 'vc.speaker' : 'vc.speaker_off');
+}
+
+function renderConvState(res) {
+  const prog = res.progress || { done: 0, total: 6 };
+  const pct = prog.total ? Math.round((prog.done / prog.total) * 100) : 0;
+  CONV.lastSay = res.question || res.say || '';
+
+  if (CONV.mode === 'call') {
+    $('#vc-bar').style.width = `${pct}%`;
+    const fields = res.fields || {};
+    const gotSet = new Set(res.got || []);
+    const chips = fieldsOf(CONV.vt)
+      .filter((f) => fields[f.key] != null && fields[f.key] !== '' && fields[f.key] !== false)
+      .map((f) => {
+        const val = f.key === 'bp_systolic' && fields.bp_diastolic ? `${fields.bp_systolic}/${fields.bp_diastolic}` : fmt(f, fields[f.key]);
+        if (f.key === 'bp_diastolic' && fields.bp_systolic) return null;
+        return el('span', { class: `vc-chip${gotSet.has(f.key) ? ' new' : ''}` }, `${short(fieldLabel(CONV.vt, f))}: ${val}`);
+      }).filter(Boolean);
+    $('#vc-fields').replaceChildren(...chips);
+    $('#vc-flags').replaceChildren(...pills(res.flags || []));
+    $('#vc-preview').hidden = !chips.length && !(res.flags || []).length;
+  } else if (CONV.mode === 'qa') {
+    $('#qa-step').textContent = `${prog.done}/${prog.total}`;
+    $('#qa-bar').style.width = `${pct}%`;
+    $('#qa-question').textContent = res.question || res.say || '';
+    if (!S.review) {
+      S.review = { fields: {}, flags: [], missing: [], problems: [], unplaced: [], learned: [], engine: 'rules' };
+      renderReview(res.fields || {});
+    }
+    const got = res.got || [];
+    merge(res.fields || {}, (k) => got.includes(k));
+    got.forEach((k) => { S.edited.add(k); S.heard[k] = res.fields[k]; });
+    Object.assign(S.review, { flags: res.flags || [], missing: res.missing || [], problems: [] });
+    renderFlags(S.review);
+    setStep(res.complete ? 'save' : 'check');
+  }
+}
+
+async function handleTurnResponse(res, seq) {
+  if (seq !== CONV.seq || !CONV.active) return;
+  renderConvState(res);
+  addConvBubble('bot', res.say);
+
+  if (res.saved) {
+    CONV.savedVisit = res.visit || true;
+    setConvState('speaking');
+    await sayAndWait(res.say, seq, false);
+    if (seq !== CONV.seq) return;
+    setConvState('ended');
+    if (CONV.mode === 'call') {
+      clearInterval(CONV.timer);
+      $('#vc-controls').hidden = true;
+      $('#vc-form').hidden = true;
+      $('#vc-done').hidden = false;
+      toast(res.say);
+    } else {
+      toast(res.say);
+      stopConv(false);
+      await goHome();
+    }
+    return;
+  }
+
+  setConvState('speaking');
+  await sayAndWait(res.say, seq, false);
+  if (seq !== CONV.seq || !CONV.active) return;
+  if (!CONV.muted) listenForConv(seq);
+  else setConvState('paused');
+}
+
+async function startConv(mode, vt) {
+  stopMic({ discard: true });
+  stopConv(false);
+  hush();
+  const seq = ++CONV.seq;
+  Object.assign(CONV, {
+    active: true, mode, callId: null, vt, lang: convLang(),
+    muted: false, speaker: mode === 'call' ? true : voiceOn(),
+    lastSay: '', interim: '', finalText: '', savedVisit: null,
+  });
+
+  if (mode === 'call') {
+    const dlg = $('#voice-call-dialog');
+    $('#vc-vt').textContent = t(`vt.${vt}`);
+    $('#vc-log').replaceChildren();
+    $('#vc-fields').replaceChildren();
+    $('#vc-flags').replaceChildren();
+    $('#vc-preview').hidden = true;
+    $('#vc-controls').hidden = false;
+    $('#vc-form').hidden = false;
+    $('#vc-done').hidden = true;
+    $('#vc-text').value = '';
+    $('#vc-bar').style.width = '0%';
+    $('#vc-timer').textContent = '00:00';
+    $('#vc-phone-link').hidden = !S.caps.call;
+    updateMuteUi();
+    updateSpeakerUi();
+    setConvState('ringing');
+    if (!dlg.open) dlg.showModal();
+    playRingTone();
+    await wait(900);
+    if (seq !== CONV.seq || !CONV.active) return;
+  } else {
+    $('#qa-panel').hidden = false;
+    $('#qa-log').replaceChildren();
+    $('#qa-input').value = '';
+    $('#qa-bar').style.width = '0%';
+    $('#qa-step').textContent = '0/6';
+    $('#qa-question').textContent = '';
+    if (!S.review) {
+      S.review = { fields: {}, flags: [], missing: [], problems: [], unplaced: [], learned: [], engine: 'rules' };
+      S.edited = new Set();
+      S.heard = {};
+      renderReview({});
+    }
+    setConvState('thinking');
+    $('#qa-panel').scrollIntoView({ behavior: calm() ? 'auto' : 'smooth', block: 'start' });
+  }
+
+  let res;
+  try {
+    res = await api('/api/local-call/start', {
+      method: 'POST',
+      body: JSON.stringify({
+        visit_type: vt,
+        lang: CONV.lang,
+        fields: mode === 'qa' && $('#form')?.elements.length ? collect() : {},
+      }),
+    });
+  } catch (e) {
+    toast(isNetworkError(e) ? t('rec.net_needed') : e.message);
+    stopConv(false);
+    if (mode === 'call' && $('#voice-call-dialog').open) $('#voice-call-dialog').close();
+    return;
+  }
+  if (seq !== CONV.seq || !CONV.active) return;
+  CONV.callId = res.call_id;
+  if (mode === 'call') {
+    CONV.t0 = Date.now();
+    clearInterval(CONV.timer);
+    CONV.timer = setInterval(() => {
+      $('#vc-timer').textContent = formatTimer(Math.floor((Date.now() - CONV.t0) / 1000));
+    }, 1000);
+  }
+  await handleTurnResponse(res, seq);
+}
+
+async function sendConvReply(text, skip = false) {
+  if (!CONV.active || !CONV.callId) return;
+  stopConvRec();
+  hush();
+  const seq = ++CONV.seq;
+  if (skip) addConvBubble('me', t('qa.skipped'));
+  else if (text) addConvBubble('me', text);
+  setConvState('thinking');
+  try {
+    const res = await api('/api/local-call/reply', {
+      method: 'POST',
+      body: JSON.stringify({
+        call_id: CONV.callId,
+        said: text || '',
+        skip,
+        fields: CONV.mode === 'qa' && $('#form')?.elements.length ? collect() : null,
+      }),
+    });
+    if (seq !== CONV.seq || !CONV.active) return;
+    await handleTurnResponse(res, seq);
+  } catch (e) {
+    if (seq !== CONV.seq || !CONV.active) return;
+    toast(isNetworkError(e) ? t('rec.net_needed') : e.message);
+    setConvState('paused');
+  }
+}
+
+function stopConv(notifyServer = true) {
+  const id = CONV.callId;
+  CONV.seq += 1;
+  CONV.active = false;
+  CONV.callId = null;
+  stopConvRec();
+  clearInterval(CONV.timer);
+  CONV.timer = null;
+  hush();
+  if (notifyServer && id && navigator.onLine) {
+    api('/api/local-call/end', { method: 'POST', body: JSON.stringify({ call_id: id }) }).catch(() => {});
+  }
+  if (CONV.mode === 'qa') $('#qa-panel').hidden = true;
+  CONV.mode = null;
+}
+
+function openVoiceCall(vt) {
+  startConv('call', vt || myVt());
+}
+
+async function startQaFromHome(vt) {
+  openRecord(vt || myVt());
+  await startConv('qa', vt || myVt());
+}
+
+$('#qa-start').addEventListener('click', () => startConv('qa', S.vt));
+$('#rec-call').addEventListener('click', () => openVoiceCall(S.vt));
+$('#qa-stop').addEventListener('click', () => stopConv(true));
+$('#qa-skip').addEventListener('click', () => sendConvReply('', true));
+$('#qa-repeat').addEventListener('click', async () => {
+  if (!CONV.active || !CONV.lastSay) return;
+  stopConvRec();
+  const seq = ++CONV.seq;
+  setConvState('speaking');
+  await sayAndWait(CONV.lastSay, seq, true);
+  if (seq === CONV.seq && CONV.active && !CONV.muted) listenForConv(seq);
+});
+$('#qa-mic').addEventListener('click', () => {
+  if (!CONV.active) return;
+  if (CONV.rec) {
+    CONV.muted = true;
+    stopConvRec();
+    setConvState('paused');
+  } else {
+    CONV.muted = false;
+    listenForConv(CONV.seq);
+  }
+});
+$('#qa-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const val = $('#qa-input').value.trim();
+  if (!val) return;
+  $('#qa-input').value = '';
+  CONV.muted = false;
+  sendConvReply(val, false);
+});
+
+$('#vc-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const val = $('#vc-text').value.trim();
+  if (!val) return;
+  $('#vc-text').value = '';
+  sendConvReply(val, false);
+});
+$('#vc-mute').addEventListener('click', () => {
+  if (!CONV.active) return;
+  CONV.muted = !CONV.muted;
+  updateMuteUi();
+  if (CONV.muted) { stopConvRec(); if (CONV.state === 'listening') setConvState('paused'); }
+  else if (CONV.state === 'paused') listenForConv(CONV.seq);
+});
+$('#vc-speaker').addEventListener('click', () => {
+  CONV.speaker = !CONV.speaker;
+  updateSpeakerUi();
+  if (!CONV.speaker) hush();
+});
+$('#vc-skip').addEventListener('click', () => sendConvReply('', true));
+function closeVoiceCall() {
+  const wasSaved = !!CONV.savedVisit;
+  const vt = CONV.vt;
+  stopConv(true);
+  if ($('#voice-call-dialog').open) $('#voice-call-dialog').close();
+  if (wasSaved && S.view === 'home') goHome();
+  return vt;
+}
+$('#vc-hangup').addEventListener('click', closeVoiceCall);
+$('#vc-close').addEventListener('click', closeVoiceCall);
+$('#voice-call-dialog').addEventListener('cancel', (e) => { e.preventDefault(); closeVoiceCall(); });
+$('#vc-view-reg').addEventListener('click', () => {
+  const vt = closeVoiceCall();
+  openRegister(vt);
+});
+$('#vc-again').addEventListener('click', () => openVoiceCall(CONV.vt));
+$('#vc-real-call').addEventListener('click', () => {
+  closeVoiceCall();
+  openCall();
 });
 
 // ---------- Boot ----------

@@ -15,6 +15,13 @@
     <symbol id="i-back" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M15 5l-7 7 7 7"/></symbol>
     <symbol id="i-phone" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M6.6 3.5h2.6l1.4 4.2-2 1.3a12 12 0 0 0 6.4 6.4l1.3-2 4.2 1.4v2.6a2 2 0 0 1-2.2 2A17 17 0 0 1 4.6 5.7a2 2 0 0 1 2-2.2Z"/></symbol>
     <symbol id="i-book" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3V4Zm0 13a3 3 0 0 1 3-3h11M9 8h6"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-4.5 4V16H6.5A2.5 2.5 0 0 1 4 13.5v-8Z"/><path fill="currentColor" d="M8.5 9.5a1 1 0 1 1 0 2 1 1 0 0 1 0-2Zm3.5 0a1 1 0 1 1 0 2 1 1 0 0 1 0-2Zm3.5 0a1 1 0 1 1 0 2 1 1 0 0 1 0-2Z"/></symbol>
+    <symbol id="i-hangup" viewBox="0 0 24 24"><path fill="currentColor" d="M21 15.2c0 .6-.3 1.2-.8 1.5l-2.3 1.5c-.5.3-1.2.4-1.7.1l-2.4-1.2a1 1 0 0 1-.5-.9V14c-1.8-.4-3.7-.4-5.5 0v2.2c0 .4-.2.7-.5.9L4.9 18.3c-.5.3-1.2.2-1.7-.1L.9 16.7c-.5-.3-.8-.9-.8-1.5 0-1.3.7-2.6 1.8-3.4C5 9.7 8.4 8.6 12 8.6s7 1.1 10.1 3.2c1.1.8 1.8 2.1 1.8 3.4h-2.9Z" transform="translate(-1 -1) scale(1.08)"/></symbol>
+    <symbol id="i-mute" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M9 9v3a3 3 0 0 0 5.1 2.1M15 9.3V6a3 3 0 0 0-5.9-.8M19 10v2a7 7 0 0 1-1.3 4M5 10v2a7 7 0 0 0 10.7 6M12 19v3M3 3l18 18"/></symbol>
+    <symbol id="i-speaker" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M11 5 6 9H3v6h3l5 4V5Zm4.5 3.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></symbol>
+    <symbol id="i-speaker-off" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M11 5 6 9H3v6h3l5 4V5Zm5 4 6 6m0-6-6 6"/></symbol>
+    <symbol id="i-skip" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="m5 5 9 7-9 7V5Zm12 0v14"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path fill="currentColor" d="M3.4 20.4 21 12 3.4 3.6l-.1 6.7L15 12 3.3 13.7l.1 6.7Z"/></symbol>
   </svg>
 
   <header class="bar no-print">
@@ -49,6 +56,57 @@
       <button class="primary big" type="submit" data-i18n="call.ring"></button>
     </form>
     <form method="dialog"><button class="ghost wide" data-i18n="lang.close"></button></form>
+  </dialog>
+
+  <dialog id="voice-call-dialog" class="vc-dialog" aria-labelledby="vc-name">
+    <div class="vc-shell">
+      <div class="vc-top">
+        <span class="vc-badge" id="vc-vt"></span>
+        <button id="vc-close" class="vc-top-btn" type="button" data-i18n="lang.close"></button>
+      </div>
+      <div class="vc-hero">
+        <div class="vc-avatar" id="vc-avatar" aria-hidden="true"><span>बो</span></div>
+        <h2 id="vc-name" data-i18n="vc.title"></h2>
+        <p class="vc-status" id="vc-status" aria-live="polite"></p>
+        <p class="vc-timer" id="vc-timer">00:00</p>
+        <div class="vc-progress"><i id="vc-bar"></i></div>
+      </div>
+      <div class="vc-log" id="vc-log" aria-live="polite"></div>
+      <p class="vc-live" id="vc-live"></p>
+      <div class="vc-preview" id="vc-preview" hidden>
+        <div class="vc-flags" id="vc-flags"></div>
+        <div class="vc-fields" id="vc-fields"></div>
+      </div>
+      <form id="vc-form" class="vc-input">
+        <input id="vc-text" type="text" autocomplete="off" data-i18n-ph="qa.type_ph">
+        <button type="submit" class="vc-send" data-i18n-aria="qa.send"><svg width="20" height="20" aria-hidden="true"><use href="#i-send"/></svg></button>
+      </form>
+      <div class="vc-controls" id="vc-controls">
+        <button id="vc-mute" class="vc-btn" type="button" aria-pressed="false">
+          <span class="vc-circle"><svg width="24" height="24" aria-hidden="true"><use href="#i-mic"/></svg></span>
+          <small id="vc-mute-lbl" data-i18n="vc.mute"></small>
+        </button>
+        <button id="vc-skip" class="vc-btn" type="button">
+          <span class="vc-circle"><svg width="24" height="24" aria-hidden="true"><use href="#i-skip"/></svg></span>
+          <small data-i18n="qa.skip"></small>
+        </button>
+        <button id="vc-speaker" class="vc-btn" type="button" aria-pressed="true">
+          <span class="vc-circle"><svg width="24" height="24" aria-hidden="true"><use href="#i-speaker"/></svg></span>
+          <small id="vc-speaker-lbl" data-i18n="vc.speaker"></small>
+        </button>
+        <button id="vc-hangup" class="vc-btn vc-end" type="button">
+          <span class="vc-circle"><svg width="26" height="26" aria-hidden="true"><use href="#i-hangup"/></svg></span>
+          <small data-i18n="vc.end"></small>
+        </button>
+      </div>
+      <div class="vc-done" id="vc-done" hidden>
+        <button id="vc-view-reg" class="primary big" type="button" data-i18n="home.view_register"></button>
+        <button id="vc-again" class="ghost wide" type="button" data-i18n="vc.new_call"></button>
+      </div>
+      <div class="vc-phone-link" id="vc-phone-link" hidden>
+        <button id="vc-real-call" class="vc-alt" type="button" data-i18n="vc.call_real_phone"></button>
+      </div>
+    </div>
   </dialog>
 
   <main>
@@ -121,6 +179,41 @@
         <li data-step="check" data-i18n="rec.step_check"></li>
         <li data-step="save" data-i18n="rec.step_save"></li>
       </ol>
+
+      <div class="qa-launch">
+        <button id="qa-start" class="qa-cta" type="button">
+          <svg width="22" height="22" aria-hidden="true"><use href="#i-chat"/></svg>
+          <span data-i18n="qa.start"></span>
+        </button>
+        <button id="rec-call" class="qa-call" type="button">
+          <svg width="20" height="20" aria-hidden="true"><use href="#i-phone"/></svg>
+          <span data-i18n="vc.start"></span>
+        </button>
+      </div>
+
+      <div id="qa-panel" class="qa-panel" hidden>
+        <div class="qa-head">
+          <div class="qa-meta">
+            <b data-i18n="qa.title"></b>
+            <span id="qa-step" class="qa-step">0/6</span>
+            <span id="qa-state" class="qa-state"></span>
+          </div>
+          <button id="qa-stop" class="ghost small" type="button" data-i18n="qa.stop"></button>
+        </div>
+        <div class="qa-track"><i id="qa-bar"></i></div>
+        <p id="qa-question" class="qa-question" aria-live="polite"></p>
+        <div id="qa-log" class="qa-log"></div>
+        <p id="qa-live" class="qa-live" aria-live="polite"></p>
+        <form id="qa-form" class="qa-form">
+          <input id="qa-input" type="text" autocomplete="off" data-i18n-ph="qa.type_ph">
+          <button type="submit" class="primary qa-send" data-i18n-aria="qa.send"><svg width="18" height="18" aria-hidden="true"><use href="#i-send"/></svg></button>
+        </form>
+        <div class="qa-actions">
+          <button id="qa-mic" class="ghost small" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-mic"/></svg><span id="qa-mic-lbl" data-i18n="qa.listen"></span></button>
+          <button id="qa-skip" class="ghost small" type="button"><svg width="16" height="16" aria-hidden="true"><use href="#i-skip"/></svg><span data-i18n="qa.skip"></span></button>
+          <button id="qa-repeat" class="ghost small" type="button" data-i18n="qa.repeat"></button>
+        </div>
+      </div>
 
       <div class="mic-zone">
         <button id="mic" class="mic" type="button" aria-pressed="false" data-i18n-aria="rec.start">

@@ -287,3 +287,50 @@ def test_pata_nahi_for_a_required_name_asks_again(c):
     for said in ("पता नहीं", "पति का नाम तो पता नहीं है जी"):  # short and long: neither saves "पता" as a name
         r = tool(c, "listen", call_id=call_id, said=said)
         assert "husband_name" not in r["fields"] and "पति का नाम ज़रूरी है, पूछकर बता दीजिए" in r["say"]
+
+
+def test_local_call_qa_flow_english_and_save(c):
+    r = c.post("/api/local-call/start", json={"visit_type": "anc", "lang": "en"})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    cid = d["call_id"]
+    assert d["ask"] == "name" and "woman's name" in d["question"].lower()
+
+    r = c.post("/api/local-call/reply", json={"call_id": cid, "said": "Sunita"}).json()
+    assert r["fields"]["name"] == "Sunita" and r["ask"] == "husband_name"
+
+    r = c.post("/api/local-call/reply", json={"call_id": cid, "said": "Ramesh"}).json()
+    assert r["fields"]["husband_name"] == "Ramesh" and r["ask"] == "months_pregnant"
+
+    # Skip a required field should refuse and ask again
+    r = c.post("/api/local-call/reply", json={"call_id": cid, "skip": True}).json()
+    assert r["ask"] == "months_pregnant" and "required" in r["problem"].lower()
+
+    # Multi-field answer fills remaining values at once
+    r = c.post("/api/local-call/reply", json={"call_id": cid, "said": "7 months, BP 150 by 100, Hb 6.5"}).json()
+    assert r["fields"]["months_pregnant"] == 7 and r["fields"]["bp_systolic"] == 150 and r["fields"]["hb_g_dl"] == 6.5
+    assert r["ask"] == "weight_kg"
+
+    # Skipping optional weight moves to read-back confirmation
+    r = c.post("/api/local-call/reply", json={"call_id": cid, "skip": True}).json()
+    assert r["complete"] is True and r["confirming"] is True and "150/100" in r["question"]
+
+    # Saying "no" does not save
+    r = c.post("/api/local-call/reply", json={"call_id": cid, "said": "no wait"}).json()
+    assert r["saved"] is False
+
+    # Saying "yes" saves the visit and flags high risk
+    r = c.post("/api/local-call/reply", json={"call_id": cid, "said": "yes save"}).json()
+    assert r["saved"] is True and r["visit"]["id"] and "Alert" in r["say"]
+
+
+def test_local_call_qa_flow_hindi_and_end(c):
+    r = c.post("/api/local-call/start", json={"visit_type": "child", "lang": "hi"})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    cid = d["call_id"]
+    assert d["ask"] == "name" and "बच्चे का नाम" in d["question"]
+    r = c.post("/api/local-call/reply", json={"call_id": cid, "said": "आरव"}).json()
+    assert r["fields"]["name"] == "आरव" and r["ask"] == "mother_name"
+    assert c.post("/api/local-call/end", json={"call_id": cid}).status_code == 200
+    assert c.post("/api/local-call/reply", json={"call_id": cid, "said": "सीमा"}).status_code == 404

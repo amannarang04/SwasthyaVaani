@@ -543,3 +543,350 @@ def _write(c: dict, fields: dict) -> dict:
     say = "सेव हो गया।" + (f" ध्यान दें: {'। '.join(high)}।" if high else "") + " कोई और एंट्री करनी है?"
     c.update(saved_say=say, saved_at=time.time(), confirming=False)
     return {"saved": True, "say": say}
+
+
+# ---------- In-app interactive Voice Call & Guided Q&A (works without Bolna keys) ----------
+UNITS_EN = {"years": "years", "months": "months", "kg": "kg", "cm": "cm", "g/dL": "g/dL", "mmHg": "mmHg"}
+QUESTIONS = {
+    "hi": {
+        "anc": {
+            "name": "महिला का नाम बताइए।",
+            "husband_name": "उनके पति का नाम बताइए।",
+            "months_pregnant": "गर्भ का कौन सा महीना चल रहा है?",
+            "bp_systolic": "बीपी कितना है? जैसे एक सौ बीस बटा अस्सी।",
+            "hb_g_dl": "हीमोग्लोबिन कितना है?",
+            "weight_kg": "वजन कितने किलो है?",
+        },
+        "child": {
+            "name": "बच्चे का नाम बताइए।",
+            "mother_name": "माँ का नाम बताइए।",
+            "age_months": "बच्चे की उम्र बताइए (महीने या साल में)।",
+            "weight_kg": "बच्चे का वजन कितने किलो है?",
+            "muac_cm": "बाँह का घेरा (MUAC) कितने सेंटीमीटर है?",
+        },
+    },
+    "en": {
+        "anc": {
+            "name": "What is the woman's name?",
+            "husband_name": "What is her husband's name?",
+            "months_pregnant": "Which month of pregnancy is she in?",
+            "bp_systolic": "What is her BP? For example, 120 by 80.",
+            "hb_g_dl": "What is her haemoglobin (Hb)?",
+            "weight_kg": "What is her weight in kg?",
+        },
+        "child": {
+            "name": "What is the child's name?",
+            "mother_name": "What is the mother's name?",
+            "age_months": "How old is the child, in months or years?",
+            "weight_kg": "What is the child's weight in kg?",
+            "muac_cm": "What is the child's MUAC (arm circumference) in cm?",
+        },
+    },
+}
+SKIP_LOCAL = re.compile(
+    r"पता नहीं|नहीं पता|नहीं मालूम|मालूम नहीं|छोड़|अगला|स्किप|skip|next|pass|pata nahi|nahi pata|nahin pata|"
+    r"maloom nahi|chhod|don'?t know|do not know|not sure|unknown|no idea",
+    re.I,
+)
+LOCAL_YES = re.compile(WORD.format("हाँ|हां|हा|जी|सही|ठीक|बिल्कुल|सेव|haan|han|ha|ji|sahi|theek|thik|yes|yeah|yup|ok|okay|save|confirm|correct|right|done|sure"), re.I)
+
+
+def _label_lang(spec: dict, lang: str) -> str:
+    return re.sub(r"\s*\(.*?\)", "", spec["hi"] if lang == "hi" else spec["en"]).strip()
+
+
+def _readback_lang(vt: str, f: dict, lang: str) -> str:
+    if lang == "hi":
+        return readback(vt, f)
+    parts = []
+    for spec in VISIT_TYPES[vt]["fields"]:
+        k, v = spec["key"], f.get(spec["key"])
+        if v is None or v is False or v in ("", []) or (k == "bp_diastolic" and f.get("bp_systolic")):
+            continue
+        if k == "bp_diastolic":
+            parts.append(f"BP lower {v}")
+        elif k == "bp_systolic":
+            parts.append(f"BP {v}/{f['bp_diastolic']}" if f.get("bp_diastolic") else f"BP upper {v}")
+        elif spec["type"] == "multi":
+            parts.append(f"{_label_lang(spec, 'en')}: " + ", ".join(DANGER_SIGNS_ANC[x]["en"] for x in v))
+        elif spec["type"] == "bool":
+            parts.append(_label_lang(spec, "en"))
+        elif spec["type"] == "date" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(v)):
+            parts.append(f"{_label_lang(spec, 'en')} {v}")
+        elif spec.get("unit") == "months" and v >= 24 and v % 12 == 0:
+            parts.append(f"{_label_lang(spec, 'en')} {int(v) // 12} years")
+        else:
+            unit = UNITS_EN.get(spec.get("unit"), "")
+            parts.append(f"{_label_lang(spec, 'en')} {v} {unit}".strip())
+    return ", ".join(parts)
+
+
+def _impossible_lang(vt: str, key: str, v, lang: str) -> str:
+    if lang == "hi":
+        return _impossible(vt, key, v)
+    spec = _spec(vt, key)
+    if "min" not in spec:
+        return f"Could not understand {_label_lang(spec, 'en')}"
+    unit = UNITS_EN.get(spec.get("unit"), "")
+    return f"{_label_lang(spec, 'en')} {v} {unit} is out of range ({spec['min']} to {spec['max']} {unit}).".replace("  ", " ")
+
+
+def _local_question(vt: str, key: str, lang: str) -> str:
+    return QUESTIONS.get(lang, QUESTIONS["en"]).get(vt, {}).get(key) or (
+        f"{_label_lang(_spec(vt, key), lang)} बताइए।" if lang == "hi" else f"Tell me the {_label_lang(_spec(vt, key), 'en')}."
+    )
+
+
+def _local_progress(vt: str, fields: dict, skip: set) -> dict:
+    keys = ASK[vt]
+    done = sum(1 for k in keys if k in fields or k in skip)
+    return {"done": done, "total": len(keys), "keys": keys}
+
+
+def _local_state(c: dict, ack: str = "", got: list[str] | None = None, saved: bool = False, problem: str = "") -> dict:
+    vt, lang = c["vt"], c["lang"]
+    fields, _ = clean_fields(vt, c["fields"])
+    c["fields"] = fields
+    flags = risk_flags(vt, fields)
+    missing = missing_required(vt, fields)
+    want = ASK[vt]
+    todo = [k for k in want + missing if k not in fields and k not in c["skip"]]
+    c["ask"] = todo[0] if todo else None
+    c["confirming"] = c["ask"] is None and not saved
+    if saved:
+        question = ""
+    elif c["ask"]:
+        question = _local_question(vt, c["ask"], lang)
+    else:
+        summary = _readback_lang(vt, fields, lang)
+        question = (
+            f"मैंने लिखा: {summary}। क्या सब सही है? सेव करने के लिए हाँ बोलिए।"
+            if lang == "hi"
+            else f"I noted: {summary}. Is everything right? Say yes to save."
+        )
+    say = " ".join(p for p in (ack.strip(), question.strip()) if p)
+    return {
+        "call_id": c["id"],
+        "visit_type": vt,
+        "lang": lang,
+        "say": say,
+        "ack": ack.strip(),
+        "question": question.strip(),
+        "ask": c["ask"],
+        "complete": c["ask"] is None,
+        "confirming": c["confirming"],
+        "saved": saved,
+        "problem": problem,
+        "got": got or [],
+        "fields": fields,
+        "flags": flags,
+        "missing": missing,
+        "progress": _local_progress(vt, fields, c["skip"]),
+    }
+
+
+def _get_local_call(call_id: str, worker: dict) -> dict:
+    c = _call(call_id)
+    if not c or not c.get("local") or c["worker"]["id"] != worker["id"]:
+        raise HTTPException(404, "Call session expired. Start again.")
+    return c
+
+
+def start_local_call(worker: dict, vt: str, lang: str = "en", initial_fields: dict | None = None) -> dict:
+    now = time.time()
+    for k in [k for k, v in CALLS.items() if now - v["at"] > CALL_TTL]:
+        CALLS.pop(k, None)
+    call_id = f"l-{secrets.token_hex(4)}"
+    use_lang = "hi" if str(lang).lower().startswith("hi") else "en"
+    fields, _ = clean_fields(vt, initial_fields or {})
+    c = {
+        "id": call_id,
+        "local": True,
+        "worker": worker,
+        "vt": vt,
+        "lang": use_lang,
+        "fields": fields,
+        "heard": dict(fields),
+        "ask": None,
+        "skip": set(),
+        "edit": None,
+        "said": [],
+        "at": now,
+        "confirming": False,
+    }
+    CALLS[call_id] = c
+    greeting = (
+        f"नमस्ते {worker['name']} जी। {VISIT_TYPES[vt]['label_hi']} दर्ज करते हैं।"
+        if use_lang == "hi"
+        else f"Hello {worker['name']}. Let's record this {VISIT_TYPES[vt]['label_en'].lower()}."
+    )
+    return _local_state(c, ack=greeting)
+
+
+def apply_local_reply(
+    call_id: str,
+    worker: dict,
+    said: str,
+    skip: bool = False,
+    fields_override: dict | None = None,
+    llm_fields: dict | None = None,
+) -> dict:
+    c = _get_local_call(call_id, worker)
+    c["at"] = time.time()
+    vt, lang = c["vt"], c["lang"]
+    if fields_override is not None:
+        cleaned_ov, _ = clean_fields(vt, fields_override)
+        c["fields"] = cleaned_ov
+
+    text = said.strip()
+    if (
+        c.get("confirming")
+        and not skip
+        and text
+        and LOCAL_YES.search(text)
+        and not NOT.search(text)
+        and not re.search(r"\d", text)
+        and len(text.split()) <= 10
+    ):
+        fields, _ = clean_fields(vt, c["fields"])
+        if fields and not missing_required(vt, fields):
+            return _commit_local(c, fields)
+
+    before = dict(c["fields"])
+    asked = c["ask"]
+    bad: dict = {}
+    new: dict = {}
+
+    if skip and asked:
+        if _spec(vt, asked).get("required"):
+            bad["_needed"] = asked
+        else:
+            c["skip"].add(asked)
+    elif text and asked and len(text.split()) <= 5 and SKIP_LOCAL.search(text) and not re.search(r"\d", text):
+        if _spec(vt, asked).get("required"):
+            bad["_needed"] = asked
+        else:
+            c["skip"].add(asked)
+    elif text:
+        c["said"].append(text)
+        try:
+            raw = parser.extract(vt, text)["fields"]
+        except Exception:
+            log.exception("parser failed on local call")
+            raw = {}
+        new, _ = clean_fields(vt, raw)
+        bad = {k: v for k, v in raw.items() if k not in new and k != "name"}
+        for k in ("name", "husband_name", "mother_name"):
+            if NOT_A_NAME.search(str(new.get(k, ""))):
+                new.pop(k)
+        if asked in ("husband_name", "mother_name") and asked not in new and "name" in new:
+            new[asked] = new.pop("name")
+        if asked == "name" and "name" not in new and not new and not bad and 1 <= len(text.split()) <= 3 and not re.search(r"\d", text):
+            cleaned_name = re.sub(r"[.!?,।]+$", "", text).strip()
+            if cleaned_name and not NOT_A_NAME.search(cleaned_name) and not SKIP_LOCAL.search(cleaned_name):
+                new["name"] = cleaned_name
+        if asked and asked not in new and SKIP_LOCAL.search(text) and _spec(vt, asked).get("required"):
+            bad["_needed"] = asked
+        known = c["fields"].get("name")
+        if "name" in new and known and asked != "name" and not NAME_CUE.search(text) and db._norm(known) not in db._norm(text):
+            new.pop("name")
+        if not new and NOT.search(text):
+            new = _swap(c, text)
+        ask_spec = asked and _spec(vt, asked)
+        for k, v in list(bad.items()):
+            if ask_spec and k != asked and ask_spec.get("unit") and ask_spec.get("unit") == _spec(vt, k).get("unit") \
+                    and "bp" not in k + asked and asked not in new:
+                ok, _ = clean_fields(vt, {asked: v})
+                if ok:
+                    new.update(ok)
+                    bad.pop(k)
+        if asked and not (new.keys() | raw.keys()) - {"name"} and len(text.split()) <= 5:
+            n = parser.bare_number(text) if numeric_field(vt, asked) else None
+            if n is not None:
+                ok, _ = clean_fields(vt, {asked: n})
+                new.update(ok) if ok else bad.update({asked: n})
+        if not new and llm_fields:
+            ok_llm, _ = clean_fields(vt, llm_fields)
+            new.update(ok_llm)
+        new, _ = db.apply_learned(c["worker"]["id"], new)
+        for k, v in new.items():
+            c["heard"].setdefault(k, v)
+        c["fields"].update(new)
+
+    got_keys = [k for k, v in c["fields"].items() if before.get(k) != v]
+    got_map = {k: c["fields"][k] for k in got_keys}
+    if {"bp_systolic", "bp_diastolic"} & got_map.keys():
+        got_map.update({k: c["fields"][k] for k in ("bp_systolic", "bp_diastolic") if k in c["fields"]})
+
+    problem = ""
+    if "_needed" in bad:
+        bad.pop("_needed")
+        lbl = _label_lang(_spec(vt, asked), lang)
+        problem = f"{lbl} ज़रूरी है, बता दीजिए।" if lang == "hi" else f"{lbl} is required, please tell me."
+    elif bad:
+        problem = " ".join(_impossible_lang(vt, k, v, lang) for k, v in bad.items())
+
+    if got_map:
+        rb = _readback_lang(vt, got_map, lang)
+        updated = bool(before.keys() & got_map.keys())
+        ack = (f"ठीक है, {rb}, {'बदल दिया' if updated else 'लिख लिया'}।" if lang == "hi"
+               else f"Got it, {rb} {'updated' if updated else 'noted'}.")
+    elif problem:
+        ack = problem
+    elif new:
+        ack = "ठीक है, यही लिखा है।" if lang == "hi" else "Okay, that's already noted."
+    elif asked and asked in c["skip"]:
+        ack = "ठीक है, छोड़ देते हैं।" if lang == "hi" else "Okay, skipping that."
+    elif text:
+        ack = "माफ़ कीजिए, समझ नहीं आया। दोबारा बताइए।" if lang == "hi" else "Sorry, I didn't catch that. Please try again."
+    else:
+        ack = ""
+
+    return _local_state(c, ack=ack, got=got_keys, problem=problem)
+
+
+def _commit_local(c: dict, fields: dict) -> dict:
+    vt, wid, lang = c["vt"], c["worker"]["id"], c["lang"]
+    flags = risk_flags(vt, fields)
+    visit_id = str(uuid.uuid4())
+    recorded_at = datetime.now(timezone.utc).isoformat()
+    with SAVING:
+        with db.connect() as con:
+            con.execute(
+                "INSERT INTO visits (id, worker_id, visit_type, transcript, fields_json, flags_json, engine, recorded_at)"
+                " VALUES (?,?,?,?,?,?,'call',?)",
+                (visit_id, wid, vt, " | ".join(c["said"])[:2000], json.dumps(fields, ensure_ascii=False),
+                 json.dumps(flags, ensure_ascii=False), recorded_at),
+            )
+    db.learn(wid, c["heard"], fields)
+    high = [_spoken_flag(f["hi"] if lang == "hi" else f["en"]) for f in flags if f["level"] == "high"]
+    if lang == "hi":
+        ack = "सेव हो गया।" + (f" ध्यान दें: {'। '.join(high)}।" if high else " कोई खतरा नहीं दिखा।")
+    else:
+        ack = "Visit saved." + (f" Alert: {'; '.join(high)}." if high else " No high-risk signs.")
+    CALLS.pop(c["id"], None)
+    return {
+        "call_id": c["id"],
+        "visit_type": vt,
+        "lang": lang,
+        "say": ack,
+        "ack": ack,
+        "question": "",
+        "ask": None,
+        "complete": True,
+        "confirming": False,
+        "saved": True,
+        "problem": "",
+        "got": [],
+        "fields": fields,
+        "flags": flags,
+        "missing": [],
+        "progress": _local_progress(vt, fields, c["skip"]),
+        "visit": {"id": visit_id, "visit_type": vt, "fields": fields, "flags": flags, "recorded_at": recorded_at},
+    }
+
+
+def end_local_call(call_id: str, worker: dict) -> None:
+    c = CALLS.get(call_id)
+    if c and c.get("local") and c["worker"]["id"] == worker["id"]:
+        CALLS.pop(call_id, None)

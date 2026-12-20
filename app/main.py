@@ -16,6 +16,12 @@ from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 from . import due, calls, db, llm, parser, speech
 from .risk import clean_fields, missing_required, risk_flags
 from .schemas import DANGER_SIGNS_ANC, VISIT_TYPES, numeric_field, public_schemas, rules_data
@@ -325,11 +331,76 @@ class CallIn(BaseModel):
     phone: str = Field(max_length=20)
 
 
+class LocalCallStartIn(BaseModel):
+    visit_type: VisitType
+    lang: str = Field(default="en", max_length=10)
+    fields: dict = {}
+
+
+class LocalCallReplyIn(BaseModel):
+    call_id: str = Field(max_length=32)
+    said: str = Field(default="", max_length=1000)
+    skip: bool = False
+    fields: dict | None = None
+
+
+class LocalCallEndIn(BaseModel):
+    call_id: str = Field(max_length=32)
+
+
 @app.post("/api/call")  # "Call me": the voice agent rings her and fills the visit by talking (app/calls.py)
 async def call_me(body: CallIn, worker: dict = Depends(current_worker)):
     if not calls.enabled():
         raise HTTPException(503, "Phone calls are not set up")
     return await calls.start_call(worker, body.phone)
+
+
+@app.post("/api/local-call/start")
+def local_call_start(body: LocalCallStartIn, worker: dict = Depends(current_worker)):
+    return calls.start_local_call(worker, body.visit_type, body.lang, body.fields)
+
+
+@app.post("/api/local-call/reply")
+async def local_call_reply(body: LocalCallReplyIn, worker: dict = Depends(current_worker)):
+    c = calls._get_local_call(body.call_id, worker)
+    text = body.said.strip()
+    llm_fields = None
+    # When the deterministic rule parser doesn't extract anything useful, let the optional LLM parse it
+    # (confirmation yes/no, skips, and bare numbers are handled deterministically inside apply_local_reply).
+    if (
+        llm.enabled()
+        and text
+        and not body.skip
+        and not c.get("confirming")
+        and not calls.SKIP_LOCAL.search(text)
+    ):
+        try:
+            rule_raw = parser.extract(c["vt"], text)["fields"]
+        except Exception:
+            rule_raw = {}
+        cleaned_rule, _ = clean_fields(c["vt"], rule_raw)
+        asked = c.get("ask")
+        # If the user said a bare number or short name for the asked field, skip the LLM call to keep replies instant.
+        bare = asked and numeric_field(c["vt"], asked) and parser.bare_number(text) is not None
+        short_name = asked in ("name", "husband_name", "mother_name") and len(text.split()) <= 3 and not any(ch.isdigit() for ch in text)
+        if not cleaned_rule and not bare and not short_name and len(text.split()) >= 2:
+            got = await llm.extract(c["vt"], text, cleaned_rule)
+            if got:
+                llm_fields = got.get("fields")
+    return calls.apply_local_reply(
+        body.call_id,
+        worker,
+        body.said,
+        skip=body.skip,
+        fields_override=body.fields,
+        llm_fields=llm_fields,
+    )
+
+
+@app.post("/api/local-call/end")
+def local_call_end(body: LocalCallEndIn, worker: dict = Depends(current_worker)):
+    calls.end_local_call(body.call_id, worker)
+    return {"ok": True}
 
 
 app.include_router(calls.router)

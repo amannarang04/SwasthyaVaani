@@ -1,7 +1,7 @@
-# Render Blueprint: New > Blueprint > pick this repo. Free plan, keyless, demo accounts seeded on start.
+# Render Blueprint: New > Blueprint > pick this repo. Free plan, demo accounts seeded on start.
 services:
   - type: web
-    name: boloregister
+    name: swasthyavaani
     runtime: docker
     plan: free
     healthCheckPath: /api/health
@@ -10,3 +10,12 @@ services:
         value: "8000"
       - key: WORKERS       # free plan has ~512 MB RAM and a fraction of a CPU; one process is enough
         value: "1"
+      - key: SEED_DEMO
+        value: "1"
+      # Optional keys (set in Render Dashboard -> Environment):
+      # ANTHROPIC_API_KEY
+      # SARVAM_API_KEY
+      # ELEVENLABS_API_KEY
+      # BOLNA_API_KEY
+      # BOLNA_AGENT_ID
+      # BOLNA_TOOL_SECRET
