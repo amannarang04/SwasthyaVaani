@@ -1,0 +1,12 @@
+# Render Blueprint: New > Blueprint > pick this repo. Free plan, keyless, demo accounts seeded on start.
+services:
+  - type: web
+    name: boloregister
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT          # the container listens on 8000
+        value: "8000"
+      - key: WORKERS       # free plan has ~512 MB RAM and a fraction of a CPU; one process is enough
+        value: "1"

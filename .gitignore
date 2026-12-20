@@ -1,0 +1,9 @@
+.venv/
+data/
+__pycache__/
+.pytest_cache/
+.env
+.DS_Store
+
+# Private prep notes for the finale (strategy, jury); the deck in finale/ is committed
+finale/*.md

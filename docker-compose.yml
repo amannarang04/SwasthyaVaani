@@ -1,0 +1,16 @@
+services:
+  app:
+    build: .
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      # Optional. Empty = keyless rule-based parser. Set it to use Claude for extraction.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      WORKERS: ${WORKERS:-4}
+      SEED_DEMO: ${SEED_DEMO:-1}
+    volumes:
+      - bolo-data:/data
+    restart: unless-stopped
+
+volumes:
+  bolo-data:
